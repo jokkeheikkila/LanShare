@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-04
+
+### Added
+- **Live Resume Verification Progress**: Added `Verifying '<name>' (X / Y)...` progress indicators (spinner in GUI, highlighted status in TUI, `[VERIFY]` in CLI) during SHA-256 prefix verification for files `>= 1 MB`, with immediate async cancellation and scaled host-verification timeouts for large files.
+
 ### Security
 - **Terminal & Log Escape Sanitization**: Stripped ASCII C0/DEL and Unicode C1 control characters across TUI `ScreenBuffer`, CLI tables, client protocol responses, filenames, and disk log spooling to prevent ANSI/OSC terminal escape injection and log forging.
 - **UDP Replay, IP-Spoofing & Beacon Flood Defenses**: Bound Unix epoch timestamps (`±90 s` window) and `(client_ip, target_ip)` endpoints into V3 `DiscoveryProbe` and `ReverseConnectRequest` messages, added time-bounded (`180 s`) server nonce replay caches and probe reply concurrency limits, and enforced a per-IP quota (`MAX_BEACONS_PER_IP = 8`) in `DiscoveryService` so a single noisy host cannot evict other peers.
@@ -17,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Modularized UI & Core Architecture**: Split monolithic `src/app.rs`, `src/tui.rs`, and `src/core.rs` into focused submodules under `src/app/`, `src/tui/`, and `src/core/`.
 - **Removed `local-ip-address` & Fixed Windows Subnet Masks**: Replaced `local-ip-address` (eliminating `neli` and duplicate `syn v2` on Linux) with unified `libc::getifaddrs` (Unix) and Win32 `GetAdaptersAddresses` (`windows-sys`) using real `OnLinkPrefixLength` IPv4 subnet masks on Windows, and replaced raw `libc::setsockopt(SO_REUSEPORT)` with `socket2::Socket::set_reuse_port`.
+
+### Fixed
+- **Mixed-Folder & Slow-Start ETA Accuracy**: Fixed `EtaStabilizer` slow-start outlier latching and `estimate_folder_remaining_seconds` extrapolating multi-GB transfer time across remaining small files; `FolderProgressTracker` now measures actual network bytes received from streaming start.
+- **Windows Explorer Reveal & Adapter Buffer Alignment**: Used `CommandExt::raw_arg` for `explorer /select,"<path>"` on Windows and 8-byte aligned `Vec<u64>` buffers for `GetAdaptersAddresses`.
 
 ## [1.2.0] - 2026-11-23
 
@@ -101,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Direct IP Connect support for Tailscale (`100.64.0.0/10`) and private LAN/ULA subnets, plus offline `--test` simulated multi-peer mode.
 - Read-only path validation, symlink/`O_NOFOLLOW` protection, `--secret-env` / `--secret-stdin` secret loading, and bounded OS-standard log rotation.
 
-[Unreleased]: https://github.com/jokkeheikkila/LanShare/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/jokkeheikkila/LanShare/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/jokkeheikkila/LanShare/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jokkeheikkila/LanShare/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/jokkeheikkila/LanShare/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/jokkeheikkila/LanShare/compare/v1.1.0...v1.1.1
