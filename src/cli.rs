@@ -1,6 +1,6 @@
 use crate::client::{self, ConnectionContext, TransferProgress};
 use crate::core::{
-    default_mock_peers, dirs_fallback, estimate_folder_remaining_seconds,
+    default_mock_peers, dirs_fallback, estimate_folder_remaining_seconds_with_done,
     estimate_remaining_seconds, execute_queued_download, format_file_size, format_remaining_time,
     mock_directory_entries, mock_folder_total_bytes, read_secret_from_env, read_secret_from_stdin,
     run_mock_server_downloads, sort_shared_paths, test_downloads_dir, validate_cli_secret, Local,
@@ -9,7 +9,9 @@ use crate::core::{
 use crate::protocol::{
     ClientCommand, FileEntry, ServerCommandResponse, DEFAULT_TCP_PORT, MIN_SECRET_LEN,
 };
-use crate::security::{clean_display_path, ensure_safe_client_dir, validate_shared_path};
+use crate::security::{
+    clean_display_path, ensure_safe_client_dir, sanitize_terminal_text, validate_shared_path,
+};
 use crate::server::{self, ServerLogEvent};
 use std::io::Write;
 use std::net::IpAddr;
@@ -564,7 +566,12 @@ pub async fn run_cli_peers<W: Write>(
     let _ = writeln!(out, "{:<36} IP ADDRESS", "HOSTNAME");
     let _ = writeln!(out, "{}", "-".repeat(56));
     for p in &peers {
-        let _ = writeln!(out, "{:<36} {}", p.host_name, p.ip);
+        let _ = writeln!(
+            out,
+            "{:<36} {}",
+            sanitize_terminal_text(&p.host_name),
+            sanitize_terminal_text(&p.ip)
+        );
     }
     let _ = writeln!(out, "{}", "-".repeat(56));
     let _ = writeln!(out, "Found {} peer(s).", peers.len());
@@ -609,9 +616,14 @@ fn write_directory_listing_table<W: Write>(
     let formatted_path = if display_path.is_empty() {
         "/".to_string()
     } else {
-        format!("/{}", display_path)
+        format!("/{}", sanitize_terminal_text(display_path))
     };
-    let _ = writeln!(out, "Listing for '{}' — {}:", host_label, formatted_path);
+    let _ = writeln!(
+        out,
+        "Listing for '{}' — {}:",
+        sanitize_terminal_text(host_label),
+        formatted_path
+    );
     let _ = writeln!(
         out,
         "{:<6}  {:>10}  {:<16}  NAME",
@@ -630,10 +642,11 @@ fn write_directory_listing_table<W: Write>(
                 format_file_size(entry.size)
             };
             let mod_str = format_modified_time(entry.modified_timestamp);
+            let clean_name = sanitize_terminal_text(&entry.name);
             let name_str = if entry.is_dir {
-                format!("{}/", entry.name)
+                format!("{}/", clean_name)
             } else {
-                entry.name.clone()
+                clean_name
             };
             let _ = writeln!(
                 out,
@@ -1153,6 +1166,12 @@ fn log_transfer_progress<W: Write>(
             write_in_place_status_line(out, &line, status_active);
             *last_progress_print = Instant::now();
         }
+    } else if crate::core::is_transfer_verifying_status(&prog.file_name) {
+        if last_progress_print.elapsed() >= Duration::from_millis(200) {
+            let line = format!("[VERIFY] {}: {}", prog.selected_target, prog.file_name);
+            write_in_place_status_line(out, &line, status_active);
+            *last_progress_print = Instant::now();
+        }
     } else if !prog.is_finished
         && prog.bytes_total > 0
         && last_progress_print.elapsed() >= Duration::from_millis(200)
@@ -1161,7 +1180,8 @@ fn log_transfer_progress<W: Write>(
         let active_rem = prog.bytes_total.saturating_sub(prog.bytes_done);
         let total_rem = active_rem.saturating_add(pending_queue_bytes);
 
-        let active_eta = estimate_folder_remaining_seconds(
+        let active_eta = estimate_folder_remaining_seconds_with_done(
+            prog.bytes_done,
             active_rem,
             prog.speed_mbps,
             prog.current_file,

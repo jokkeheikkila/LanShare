@@ -5,12 +5,12 @@ use crate::network::{
 use crate::protocol::*;
 use crate::security::{
     ensure_safe_client_dest_path, ensure_safe_client_dir, is_private_lan_ip, is_symlink_or_reparse,
-    sanitize_client_relative_path,
+    open_file_readonly_nofollow, sanitize_client_relative_path, sanitize_terminal_text,
 };
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -258,8 +258,10 @@ async fn perform_tls_client_handshake_step(
         .map_err(|_| TransferError::Recoverable("Handshake response timed out.".to_string()))?
         .map_err(|e| TransferError::Recoverable(format!("Network read error: {}", e)))?;
 
-    let resp: HandshakeResponse = serde_json::from_slice(&resp_bytes)
+    let mut resp: HandshakeResponse = serde_json::from_slice(&resp_bytes)
         .map_err(|e| TransferError::Fatal(format!("Invalid handshake response: {}", e)))?;
+    resp.server_name = sanitize_discovered_host_name(&resp.server_name);
+    resp.message = sanitize_terminal_text(&resp.message);
 
     if !resp.authenticated {
         return Err(TransferError::Fatal(resp.message));
@@ -299,7 +301,12 @@ async fn connect_via_reverse_tcp_step(
         .map_err(|e| TransferError::Recoverable(e.to_string()))?
         .port();
 
-    let rev_req = ReverseConnectRequest::new(get_computer_name(), callback_port, password);
+    let rev_req = ReverseConnectRequest::new_for_target(
+        get_computer_name(),
+        callback_port,
+        target_ip,
+        password,
+    );
     let req_bytes =
         serde_json::to_vec(&rev_req).map_err(|e| TransferError::Fatal(e.to_string()))?;
     let udp_target = SocketAddr::new(target_ip, udp_port);
@@ -550,9 +557,19 @@ pub async fn request_directory_listing_with_notice_checked(
     match resp {
         ServerCommandResponse::DirectoryListing {
             entries, notice, ..
-        } => Ok((entries, notice)),
+        } => {
+            let clean_entries = entries
+                .into_iter()
+                .map(|mut e| {
+                    e.name = sanitize_terminal_text(&e.name);
+                    e
+                })
+                .collect();
+            let clean_notice = notice.map(|n| sanitize_terminal_text(&n));
+            Ok((clean_entries, clean_notice))
+        }
         ServerCommandResponse::Error { message } => Err(DirectoryListingError {
-            message,
+            message: sanitize_terminal_text(&message),
             connection_lost: false,
         }),
         _ => Err(DirectoryListingError {
@@ -590,7 +607,9 @@ pub struct FolderProgressTracker {
     pub completed_bytes_before_file: u64,
     pub start_time: Instant,
     pub last_speed_instant: Instant,
-    pub last_speed_bytes: u64,
+    pub network_bytes_received: u64,
+    pub last_speed_network_bytes: u64,
+    pub speed_clock_started: bool,
     pub smoothed_speed_mbps: f32,
 }
 
@@ -766,6 +785,17 @@ pub async fn connect_with_wait(
     status: ReconnectProgressContext<'_>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(ClientTlsStream, HandshakeResponse), String> {
+    connect_with_wait_pinned(ctx, policy, None, progress_tx, status, cancel_rx).await
+}
+
+async fn connect_with_wait_pinned(
+    ctx: &mut ConnectionContext,
+    policy: ReconnectPolicy,
+    expected_cert_sha256: Option<[u8; 32]>,
+    progress_tx: Option<&UnboundedSender<TransferProgress>>,
+    status: ReconnectProgressContext<'_>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(ClientTlsStream, HandshakeResponse), String> {
     let mut attempt: u32 = 0;
 
     loop {
@@ -817,7 +847,12 @@ pub async fn connect_with_wait(
                             };
                             match probe_res {
                                 Ok((stream, resp))
-                                    if resp.server_name.eq_ignore_ascii_case(&expected_name) =>
+                                    if resp.server_name.eq_ignore_ascii_case(&expected_name)
+                                        && expected_cert_sha256.is_none_or(|pinned| {
+                                            crate::network::peer_certificate_sha256(
+                                                stream.get_ref().1,
+                                            ) == Some(pinned)
+                                        }) =>
                                 {
                                     ctx.ip = candidate.ip.clone();
                                     ctx.port = candidate.port;
@@ -1017,7 +1052,9 @@ pub async fn download_folder_recursively_with_policy(
                         break;
                     }
                 }
-                ServerCommandResponse::Error { message } => return Err(message),
+                ServerCommandResponse::Error { message } => {
+                    return Err(sanitize_terminal_text(&message));
+                }
                 _ => return Err("Unexpected server response".to_string()),
             }
         }
@@ -1067,7 +1104,9 @@ pub async fn download_folder_recursively_with_policy(
         completed_bytes_before_file: 0,
         start_time: Instant::now(),
         last_speed_instant: Instant::now(),
-        last_speed_bytes: 0,
+        network_bytes_received: 0,
+        last_speed_network_bytes: 0,
+        speed_clock_started: false,
         smoothed_speed_mbps: 0.0,
     };
 
@@ -1195,6 +1234,216 @@ pub async fn download_single_file_internal(
     .await
 }
 
+fn part_file_path_for(dest_file_path: &Path) -> PathBuf {
+    let mut os = dest_file_path.as_os_str().to_os_string();
+    os.push(".lanshare.part");
+    PathBuf::from(os)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalStagingKind {
+    None,
+    Part,
+    ExistingDest,
+}
+
+struct VerifyProgressContext<'a> {
+    progress_tx: Option<&'a UnboundedSender<TransferProgress>>,
+    selected_target: &'a str,
+    display_name: &'a str,
+    completed_before: u64,
+    total_bytes: u64,
+    file_index: usize,
+    total_files: usize,
+}
+
+async fn inspect_and_hash_local_file(
+    path: &Path,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    verify_ctx: Option<&VerifyProgressContext<'_>>,
+) -> Result<Option<(u64, [u8; 32], ring::digest::Context)>, String> {
+    const VERIFY_UI_THRESHOLD_BYTES: u64 = 1024 * 1024;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect local file '{}': {}",
+                crate::security::clean_display_path(path),
+                e
+            ));
+        }
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Err(
+            "Security error: Refusing to follow symbolic link or reparse point at destination."
+                .to_string(),
+        );
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Destination path '{}' is not a regular file.",
+            crate::security::clean_display_path(path)
+        ));
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+
+    let emit_verify = |hashed: u64| {
+        if file_len < VERIFY_UI_THRESHOLD_BYTES {
+            return;
+        }
+        if let Some(vctx) = verify_ctx {
+            if let Some(tx) = vctx.progress_tx {
+                let bytes_done = vctx.completed_before.saturating_add(hashed);
+                let bytes_total = vctx.total_bytes.max(file_len).max(bytes_done);
+                let _ = tx.send(TransferProgress {
+                    selected_target: vctx.selected_target.to_string(),
+                    file_name: format!(
+                        "Verifying '{}' ({} / {})...",
+                        vctx.display_name,
+                        crate::core::format_file_size(hashed),
+                        crate::core::format_file_size(file_len)
+                    ),
+                    bytes_done,
+                    bytes_total,
+                    speed_mbps: 0.0,
+                    is_finished: false,
+                    current_file: vctx.file_index,
+                    total_files: vctx.total_files,
+                    log_message: None,
+                });
+            }
+        }
+    };
+
+    emit_verify(0);
+
+    let std_file = open_file_readonly_nofollow(path).map_err(|e| {
+        format!(
+            "Failed to read local file '{}': {}",
+            crate::security::clean_display_path(path),
+            e
+        )
+    })?;
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        if *cancel_rx.borrow() {
+            return Err("Transfer cancelled by user.".to_string());
+        }
+        let n = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err("Transfer cancelled by user.".to_string());
+            }
+            res = file.read(&mut buf) => {
+                res.map_err(|e| {
+                    format!(
+                        "Failed to hash local file '{}': {}",
+                        crate::security::clean_display_path(path),
+                        e
+                    )
+                })?
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total_read += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            emit_verify(total_read);
+            last_emit = Instant::now();
+        }
+    }
+    let finished = ctx.clone().finish();
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(finished.as_ref());
+    Ok(Some((total_read, digest, ctx)))
+}
+
+fn open_file_write_nofollow(path: &Path, truncate: bool) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to open destination file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect opened destination file: {}", e))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(
+            "Security error: Destination resolved to a symbolic link or non-regular file."
+                .to_string(),
+        );
+    }
+    Ok(file)
+}
+
+async fn copy_existing_prefix_to_part(
+    src_dest: &Path,
+    part_path: &Path,
+    expected_len: u64,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let std_src = open_file_readonly_nofollow(src_dest)
+        .map_err(|e| format!("Failed to read existing partial destination: {}", e))?;
+    let std_dst = open_file_write_nofollow(part_path, true)?;
+    let mut src = tokio::fs::File::from_std(std_src);
+    let mut dst = tokio::fs::File::from_std(std_dst);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    while copied < expected_len {
+        if *cancel_rx.borrow() {
+            return Err("Transfer cancelled by user.".to_string());
+        }
+        let to_read = (expected_len - copied).min(buf.len() as u64) as usize;
+        let n = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err("Transfer cancelled by user.".to_string());
+            }
+            res = src.read(&mut buf[..to_read]) => {
+                res.map_err(|e| format!("Failed reading existing file prefix: {}", e))?
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])
+            .await
+            .map_err(|e| format!("Failed staging existing file prefix: {}", e))?;
+        copied += n as u64;
+    }
+    dst.flush()
+        .await
+        .map_err(|e| format!("Failed flushing staged prefix: {}", e))?;
+    if copied != expected_len {
+        return Err("Existing local file size changed during resume staging.".to_string());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn download_single_file_with_policy(
     stream: &mut ClientTlsStream,
@@ -1209,8 +1458,11 @@ pub async fn download_single_file_with_policy(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mut folder_tracker: Option<&mut FolderProgressTracker>,
 ) -> Result<(), String> {
+    let part_path = part_file_path_for(dest_file_path);
     ensure_safe_client_dest_path(dest_file_path)?;
+    ensure_safe_client_dest_path(&part_path)?;
 
+    let mut pinned_cert = crate::network::peer_certificate_sha256(stream.get_ref().1);
     let mut reconnect_attempts: u32 = 0;
 
     loop {
@@ -1219,21 +1471,68 @@ pub async fn download_single_file_with_policy(
             return Err("Transfer cancelled by user.".to_string());
         }
 
-        // Verify destination path is not a symlink/reparse point and inspect existing local file size for resume offset
+        // Verify neither destination nor `.lanshare.part` staging file is a symlink/reparse point,
+        // and compute SHA-256 of any existing partial/complete file so the server can cryptographically verify it.
         ensure_safe_client_dest_path(dest_file_path)?;
-        let local_len = match std::fs::symlink_metadata(dest_file_path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err("Security error: Refusing to follow symbolic link or reparse point at destination.".to_string());
-                }
-                meta.len()
-            }
-            Err(_) => 0,
+        ensure_safe_client_dest_path(&part_path)?;
+
+        let verify_display_name = dest_file_path
+            .file_name()
+            .map(|s| sanitize_terminal_text(&s.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sanitize_terminal_text(selected_target));
+        let (verify_completed_before, verify_total_bytes) = match folder_tracker {
+            Some(ref tr) => (tr.completed_bytes_before_file, tr.total_bytes),
+            None => (0, 0),
         };
+        let verify_ctx = VerifyProgressContext {
+            progress_tx: progress_tx.as_ref(),
+            selected_target,
+            display_name: &verify_display_name,
+            completed_before: verify_completed_before,
+            total_bytes: verify_total_bytes,
+            file_index,
+            total_files,
+        };
+
+        let (staging_kind, local_len, resume_sha256, prefix_ctx) = if let Some((len, dig, ctx)) =
+            inspect_and_hash_local_file(&part_path, &mut cancel_rx, Some(&verify_ctx)).await?
+        {
+            (LocalStagingKind::Part, len, Some(dig), Some(ctx))
+        } else if let Some((len, dig, ctx)) =
+            inspect_and_hash_local_file(dest_file_path, &mut cancel_rx, Some(&verify_ctx)).await?
+        {
+            (LocalStagingKind::ExistingDest, len, Some(dig), Some(ctx))
+        } else {
+            (LocalStagingKind::None, 0, None, None)
+        };
+
+        if local_len >= 1024 * 1024 {
+            if let Some(ref tx) = progress_tx {
+                let bytes_done = verify_completed_before.saturating_add(local_len);
+                let bytes_total = verify_total_bytes.max(bytes_done);
+                let _ = tx.send(TransferProgress {
+                    selected_target: selected_target.to_string(),
+                    file_name: format!(
+                        "Verifying '{}' on host ({})...",
+                        verify_display_name,
+                        crate::core::format_file_size(local_len)
+                    ),
+                    bytes_done,
+                    bytes_total,
+                    speed_mbps: 0.0,
+                    is_finished: false,
+                    current_file: file_index,
+                    total_files,
+                    log_message: None,
+                });
+            }
+        }
 
         let cmd = ClientCommand::DownloadFile {
             subpath: subpath.to_string(),
             resume_offset: local_len,
+            resume_sha256,
         };
         let cmd_bytes = serde_json::to_vec(&cmd).map_err(|e| e.to_string())?;
 
@@ -1257,9 +1556,10 @@ pub async fn download_single_file_with_policy(
                             }
                             _ => (local_len, local_len),
                         };
-                        let (new_stream, _) = connect_with_wait(
+                        let (new_stream, _) = connect_with_wait_pinned(
                             ctx,
                             policy,
+                            pinned_cert,
                             progress_tx.as_ref(),
                             ReconnectProgressContext {
                                 selected_target,
@@ -1272,6 +1572,8 @@ pub async fn download_single_file_with_policy(
                             &mut cancel_rx,
                         )
                         .await?;
+                        pinned_cert =
+                            crate::network::peer_certificate_sha256(new_stream.get_ref().1);
                         *stream = new_stream;
                         continue;
                     }
@@ -1280,69 +1582,115 @@ pub async fn download_single_file_with_policy(
             }
         }
 
-        let resp_bytes =
-            match read_frame_with_cancel_timeout(stream, policy.io_timeout, &mut cancel_rx).await {
-                Ok(b) => b,
-                Err(TransferError::Fatal(msg)) => return Err(msg),
-                Err(TransferError::Recoverable(reason)) => {
-                    if let Some(ctx) = conn_ctx.as_deref_mut() {
-                        if let Some(max) = policy.max_attempts {
-                            if reconnect_attempts >= max {
-                                return Err(reason);
-                            }
-                            reconnect_attempts += 1;
+        // Allow extra time for the host to SHA-256 hash a large resumed prefix on slow HDDs/NAS.
+        let ready_timeout = if local_len > 0 {
+            let hash_budget_secs = (local_len / (10 * 1024 * 1024)).clamp(20, 600);
+            policy.io_timeout.max(Duration::from_secs(hash_budget_secs))
+        } else {
+            policy.io_timeout
+        };
+
+        let resp_bytes = match read_frame_with_cancel_timeout(stream, ready_timeout, &mut cancel_rx)
+            .await
+        {
+            Ok(b) => b,
+            Err(TransferError::Fatal(msg)) => return Err(msg),
+            Err(TransferError::Recoverable(reason)) => {
+                if let Some(ctx) = conn_ctx.as_deref_mut() {
+                    if let Some(max) = policy.max_attempts {
+                        if reconnect_attempts >= max {
+                            return Err(reason);
                         }
-                        let (done_ui, tot_ui) = match folder_tracker {
-                            Some(ref tr) if tr.total_bytes > 0 => {
-                                (tr.completed_bytes_before_file + local_len, tr.total_bytes)
-                            }
-                            _ => (local_len, local_len),
-                        };
-                        let (new_stream, _) = connect_with_wait(
-                            ctx,
-                            policy,
-                            progress_tx.as_ref(),
-                            ReconnectProgressContext {
-                                selected_target,
-                                bytes_done: done_ui,
-                                bytes_total: tot_ui,
-                                file_index,
-                                total_files,
-                                after_drop: true,
-                            },
-                            &mut cancel_rx,
-                        )
-                        .await?;
-                        *stream = new_stream;
-                        continue;
+                        reconnect_attempts += 1;
                     }
-                    return Err(reason);
+                    let (done_ui, tot_ui) = match folder_tracker {
+                        Some(ref tr) if tr.total_bytes > 0 => {
+                            (tr.completed_bytes_before_file + local_len, tr.total_bytes)
+                        }
+                        _ => (local_len, local_len),
+                    };
+                    let (new_stream, _) = connect_with_wait_pinned(
+                        ctx,
+                        policy,
+                        pinned_cert,
+                        progress_tx.as_ref(),
+                        ReconnectProgressContext {
+                            selected_target,
+                            bytes_done: done_ui,
+                            bytes_total: tot_ui,
+                            file_index,
+                            total_files,
+                            after_drop: true,
+                        },
+                        &mut cancel_rx,
+                    )
+                    .await?;
+                    pinned_cert = crate::network::peer_certificate_sha256(new_stream.get_ref().1);
+                    *stream = new_stream;
+                    continue;
                 }
-            };
+                return Err(reason);
+            }
+        };
 
         let resp: ServerCommandResponse =
             serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())?;
 
-        let (file_name, remaining_size, total_size, start_offset, has_digest_trailer) = match resp {
+        let (
+            file_name,
+            remaining_size,
+            total_size,
+            start_offset,
+            has_digest_trailer,
+            full_file_digest,
+        ) = match resp {
             ServerCommandResponse::DownloadReady {
                 file_name,
                 remaining_size,
                 total_size,
                 start_offset,
                 has_digest_trailer,
+                full_file_digest,
             } => (
-                file_name,
+                sanitize_terminal_text(&file_name),
                 remaining_size,
                 total_size,
                 start_offset,
                 has_digest_trailer,
+                full_file_digest,
             ),
-            ServerCommandResponse::Error { message } => return Err(message),
+            ServerCommandResponse::Error { message } => {
+                return Err(sanitize_terminal_text(&message));
+            }
             _ => return Err("Unexpected server response".to_string()),
         };
 
-        // File is already fully present on client!
+        if start_offset.checked_add(remaining_size) != Some(total_size) {
+            return Err(format!(
+                "Protocol error for '{}': invalid byte range ({} + {} != {}).",
+                file_name, start_offset, remaining_size, total_size
+            ));
+        }
+
+        // File is already fully present and verified on client (or is a 0-byte empty file)!
         if remaining_size == 0 {
+            if total_size == 0 {
+                ensure_safe_client_dest_path(dest_file_path)?;
+                let _ = open_file_write_nofollow(dest_file_path, true)?;
+                let _ = std::fs::remove_file(&part_path);
+            } else {
+                if local_len != total_size || start_offset != total_size {
+                    return Err(format!(
+                        "Resume offset mismatch for '{}': expected {} local bytes, found {}.",
+                        file_name, start_offset, local_len
+                    ));
+                }
+                if staging_kind == LocalStagingKind::Part {
+                    ensure_safe_client_dest_path(dest_file_path)?;
+                    std::fs::rename(&part_path, dest_file_path)
+                        .map_err(|e| format!("Failed to finalize downloaded file: {}", e))?;
+                }
+            }
             if let Some(ref tx) = progress_tx {
                 let is_folder_batch = folder_tracker.is_some();
                 let (bytes_done, bytes_total, speed) = if let Some(ref tr) = folder_tracker {
@@ -1375,7 +1723,7 @@ pub async fn download_single_file_with_policy(
                             None
                         } else {
                             Some(format!(
-                                "Skipped '{}' (already exists on client with full size)",
+                                "Skipped '{}' (already exists on client and verified)",
                                 file_name
                             ))
                         },
@@ -1385,40 +1733,39 @@ pub async fn download_single_file_with_policy(
             return Ok(());
         }
 
-        // Re-verify destination is not a symlink/reparse point right before opening for writing
+        // Re-verify destination and `.lanshare.part` staging paths right before opening for writing
         ensure_safe_client_dest_path(dest_file_path)?;
+        ensure_safe_client_dest_path(&part_path)?;
 
         if start_offset > 0 {
-            let local_len = tokio::fs::metadata(dest_file_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
             if local_len != start_offset {
                 return Err(format!(
                     "Resume offset mismatch for '{}': expected {} local bytes, found {}.",
                     file_name, start_offset, local_len
                 ));
             }
+            if staging_kind == LocalStagingKind::ExistingDest {
+                copy_existing_prefix_to_part(
+                    dest_file_path,
+                    &part_path,
+                    start_offset,
+                    &mut cancel_rx,
+                )
+                .await?;
+            }
         }
 
-        // Open local file with symlink protection: truncate if start_offset == 0, append if start_offset > 0
-        let std_dest = {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create(true).write(true);
-            if start_offset == 0 {
-                opts.truncate(true);
-            } else {
-                opts.append(true);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            opts.open(dest_file_path)
-        }
-        .map_err(|e| format!("Failed to open destination file: {}", e))?;
+        // Stage active download writes in `<dest>.lanshare.part` with O_NOFOLLOW / reparse protection
+        let std_dest = open_file_write_nofollow(&part_path, start_offset == 0)?;
         let mut dest_file = tokio::fs::File::from_std(std_dest);
+
+        if let Some(ref mut tr) = folder_tracker {
+            if !tr.speed_clock_started {
+                tr.last_speed_instant = Instant::now();
+                tr.last_speed_network_bytes = tr.network_bytes_received;
+                tr.speed_clock_started = true;
+            }
+        }
 
         let mut remaining = remaining_size;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -1427,7 +1774,11 @@ pub async fn download_single_file_with_policy(
         let mut last_speed_bytes = total_size - remaining_size;
         let mut single_file_speed_mbps = 0.0f32;
         let mut stream_interrupted = false;
-        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut hasher = if start_offset > 0 && full_file_digest {
+            prefix_ctx.unwrap_or_else(|| ring::digest::Context::new(&ring::digest::SHA256))
+        } else {
+            ring::digest::Context::new(&ring::digest::SHA256)
+        };
 
         while remaining > 0 {
             if *cancel_rx.borrow() {
@@ -1455,21 +1806,24 @@ pub async fn download_single_file_with_policy(
                         .map_err(|e| format!("Disk write error: {}", e))?;
 
                     remaining -= n as u64;
+                    if let Some(ref mut tr) = folder_tracker {
+                        tr.network_bytes_received =
+                            tr.network_bytes_received.saturating_add(n as u64);
+                    }
 
                     if let Some(ref tx) = progress_tx {
                         let current_file_done = total_size - remaining;
 
                         // Recalculate throughput at a slower, stabilized frequency (~1000ms) with smoothing
                         if let Some(ref mut tr) = folder_tracker {
-                            let cur_total_done = tr
-                                .completed_bytes_before_file
-                                .saturating_add(current_file_done);
                             let elapsed = tr.last_speed_instant.elapsed();
                             if elapsed >= Duration::from_millis(1000)
                                 || (remaining == 0 && file_index == total_files)
                             {
                                 let dt = elapsed.as_secs_f32();
-                                let db = cur_total_done.saturating_sub(tr.last_speed_bytes);
+                                let db = tr
+                                    .network_bytes_received
+                                    .saturating_sub(tr.last_speed_network_bytes);
                                 if dt >= 0.2 {
                                     let inst_spd = (db as f32 / (1024.0 * 1024.0)) / dt;
                                     tr.smoothed_speed_mbps = if tr.smoothed_speed_mbps > 0.0 {
@@ -1478,7 +1832,7 @@ pub async fn download_single_file_with_policy(
                                         inst_spd
                                     };
                                     tr.last_speed_instant = Instant::now();
-                                    tr.last_speed_bytes = cur_total_done;
+                                    tr.last_speed_network_bytes = tr.network_bytes_received;
                                 }
                             }
                         } else {
@@ -1543,6 +1897,7 @@ pub async fn download_single_file_with_policy(
         }
 
         let _ = dest_file.flush().await;
+        drop(dest_file);
 
         if !stream_interrupted && remaining == 0 && has_digest_trailer {
             let mut trailer = [0u8; 32];
@@ -1570,6 +1925,10 @@ pub async fn download_single_file_with_policy(
         }
 
         if !stream_interrupted && remaining == 0 {
+            ensure_safe_client_dest_path(dest_file_path)?;
+            std::fs::rename(&part_path, dest_file_path)
+                .map_err(|e| format!("Failed to finalize downloaded file: {}", e))?;
+
             if let Some(ref tx) = progress_tx {
                 let is_folder_batch = folder_tracker.is_some();
                 let (rep_done, rep_total, rep_speed) = if let Some(ref tr) = folder_tracker {
@@ -1613,6 +1972,9 @@ pub async fn download_single_file_with_policy(
         }
 
         if stream_interrupted {
+            if let Some(ref mut tr) = folder_tracker {
+                tr.speed_clock_started = false;
+            }
             if *cancel_rx.borrow() {
                 let _ = stream.shutdown().await;
                 return Err("Transfer cancelled by user.".to_string());
@@ -1635,9 +1997,10 @@ pub async fn download_single_file_with_policy(
                     ),
                     _ => (current_done, total_size),
                 };
-                let (new_stream, _) = connect_with_wait(
+                let (new_stream, _) = connect_with_wait_pinned(
                     ctx,
                     policy,
+                    pinned_cert,
                     progress_tx.as_ref(),
                     ReconnectProgressContext {
                         selected_target,
@@ -1650,6 +2013,7 @@ pub async fn download_single_file_with_policy(
                     &mut cancel_rx,
                 )
                 .await?;
+                pinned_cert = crate::network::peer_certificate_sha256(new_stream.get_ref().1);
                 *stream = new_stream;
                 continue;
             }
@@ -1798,6 +2162,7 @@ mod tests {
                 total_size: 16,
                 start_offset: 0,
                 has_digest_trailer: true,
+                full_file_digest: false,
             };
             write_frame(&mut tls1, &serde_json::to_vec(&resp1).unwrap())
                 .await
@@ -1827,6 +2192,7 @@ mod tests {
                 total_size: 16,
                 start_offset: 8,
                 has_digest_trailer: true,
+                full_file_digest: false,
             };
             write_frame(&mut tls2, &serde_json::to_vec(&resp2).unwrap())
                 .await
@@ -1924,6 +2290,7 @@ mod tests {
                 total_size: 48,
                 start_offset: 0,
                 has_digest_trailer: true,
+                full_file_digest: true,
             };
             write_frame(&mut tls1, &serde_json::to_vec(&resp1).unwrap())
                 .await
@@ -1966,11 +2333,12 @@ mod tests {
                 total_size: 48,
                 start_offset: 16,
                 has_digest_trailer: true,
+                full_file_digest: true,
             };
             write_frame(&mut tls2, &serde_json::to_vec(&resp2).unwrap())
                 .await
                 .unwrap();
-            let digest = ring::digest::digest(&ring::digest::SHA256, rem);
+            let digest = ring::digest::digest(&ring::digest::SHA256, &payload_srv);
             tls2.write_all(rem).await.unwrap();
             tls2.write_all(digest.as_ref()).await.unwrap();
             tls2.flush().await.unwrap();
@@ -2249,5 +2617,71 @@ mod tests {
         assert!(res.is_err());
         // Should fail fast right after tcp_connect_timeout without waiting 1500ms for Reverse TCP
         assert!(start.elapsed() < Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn test_preexisting_corrupted_same_size_file_is_detected_and_overwritten() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target");
+        let pid = std::process::id();
+        let share_dir = base.join(format!("lanshare_corrupt_share_{}", pid));
+        let dest_dir = base.join(format!("lanshare_corrupt_dest_{}", pid));
+        let _ = std::fs::remove_dir_all(&share_dir);
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        std::fs::create_dir_all(&share_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let good_bytes = b"authentic-lanshare-file-contents-1234";
+        let bad_same_len_bytes = b"corrupted-existing-file-contents-9999";
+        assert_eq!(good_bytes.len(), bad_same_len_bytes.len());
+
+        let src_file = share_dir.join("iso.bin");
+        let dst_file = dest_dir.join("iso.bin");
+        std::fs::write(&src_file, good_bytes).unwrap();
+        // Pre-populate destination with a DIFFERENT/corrupted file of the exact same length
+        std::fs::write(&dst_file, bad_same_len_bytes).unwrap();
+
+        let (log_tx, _log_rx) = tokio::sync::mpsc::unbounded_channel();
+        let secret = "verify-full-sha256-secret";
+        let srv =
+            crate::server::start_server(vec![share_dir.clone()], secret.to_string(), None, log_tx)
+                .await
+                .unwrap();
+
+        let alias = share_dir
+            .canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let (mut stream, _) = connect_to_host("127.0.0.1", srv.port, secret)
+            .await
+            .unwrap();
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        download_single_file_internal(
+            &mut stream,
+            None,
+            "iso.bin",
+            &format!("{}/iso.bin", alias),
+            &dst_file,
+            None,
+            1,
+            1,
+            cancel_rx,
+            None,
+        )
+        .await
+        .expect("server must detect SHA-256 mismatch and re-stream full valid file");
+
+        assert_eq!(std::fs::read(&dst_file).unwrap(), good_bytes);
+        assert!(!part_file_path_for(&dst_file).exists());
+
+        let _ = srv.stop_sender.send(());
+        let _ = std::fs::remove_dir_all(&share_dir);
+        let _ = std::fs::remove_dir_all(&dest_dir);
     }
 }

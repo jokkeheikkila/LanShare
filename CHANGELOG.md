@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Terminal & Log Escape Sanitization**: Stripped ASCII C0/DEL and Unicode C1 control characters across TUI `ScreenBuffer`, CLI tables, client protocol responses, filenames, and disk log spooling to prevent ANSI/OSC terminal escape injection and log forging.
+- **UDP Replay, IP-Spoofing & Beacon Flood Defenses**: Bound Unix epoch timestamps (`±90 s` window) and `(client_ip, target_ip)` endpoints into V3 `DiscoveryProbe` and `ReverseConnectRequest` messages, added time-bounded (`180 s`) server nonce replay caches and probe reply concurrency limits, and enforced a per-IP quota (`MAX_BEACONS_PER_IP = 8`) in `DiscoveryService` so a single noisy host cannot evict other peers.
+- **Whole-File SHA-256 & `.lanshare.part` Atomic Downloads**: Active transfers now stage writes into `<file>.lanshare.part` with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` protection, verify SHA-256 over existing/partial prefixes (`resume_sha256`) and the complete assembled file (`full_file_digest`), and rename atomically on completion.
+- **Pure TLS 1.3, Zeroize Key Cache & DHCP Cert Pinning**: Disabled legacy `tls12` in `rustls`/`tokio-rustls` to enforce TLS 1.3-only connections, wrapped derived subkeys in `zeroize::Zeroizing` indexed by salted SHA-256 cache IDs, pinned peer certificate SHA-256 fingerprints across DHCP IP changes, and changed Host-tab file clicks on Windows to reveal in Explorer (`/select,`) instead of `ShellExecuteW("open")`.
+- **Release Signing & SLSA Build Provenance**: Configured SignPath Foundation Windows Authenticode signing, `SHA256SUMS.txt` generation, and cryptographic GitHub Artifact Attestations (`actions/attest-build-provenance`) in `.github/workflows/build.yml` with least-privilege `contents: read` build jobs.
+
+### Changed
+- **Modularized UI & Core Architecture**: Split monolithic `src/app.rs`, `src/tui.rs`, and `src/core.rs` into focused submodules under `src/app/`, `src/tui/`, and `src/core/`.
+- **Removed `local-ip-address` & Fixed Windows Subnet Masks**: Replaced `local-ip-address` (eliminating `neli` and duplicate `syn v2` on Linux) with unified `libc::getifaddrs` (Unix) and Win32 `GetAdaptersAddresses` (`windows-sys`) using real `OnLinkPrefixLength` IPv4 subnet masks on Windows, and replaced raw `libc::setsockopt(SO_REUSEPORT)` with `socket2::Socket::set_reuse_port`.
+
 ## [1.2.0] - 2026-11-23
 
 ### Added

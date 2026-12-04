@@ -29,6 +29,41 @@ pub fn clean_display_path(path: &Path) -> String {
     }
 }
 
+/// Strips ASCII C0 (`0x00..=0x1F`), DEL (`0x7F`), and Unicode C1 (`0x80..=0x9F`) control
+/// characters so untrusted network strings cannot inject ANSI/OSC terminal escape sequences
+/// or forge multiline log entries.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Opens an existing file read-only without following symbolic links (`O_NOFOLLOW` on Unix)
+/// or Windows reparse points (`FILE_FLAG_OPEN_REPARSE_POINT` + metadata re-verification),
+/// closing TOCTOU swap windows between path validation and file handle creation.
+pub fn open_file_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing to open symbolic link, reparse point, or non-regular file.",
+        ));
+    }
+    Ok(file)
+}
+
 /// Detects whether a path metadata represents a symbolic link or Windows reparse point (junction / mount).
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -81,12 +116,13 @@ pub fn sanitize_client_relative_path(
         if trim_name.is_empty() {
             return Err("Empty path component received from server.".to_string());
         }
-        // Check illegal characters (including drive colons like C: and null bytes)
+        // Check illegal characters (including drive colons like C:, null bytes, and control/ANSI chars)
         if trim_name.chars().any(|c| {
-            matches!(
-                c,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'
-            )
+            c.is_control()
+                || matches!(
+                    c,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'
+                )
         }) {
             return Err(format!(
                 "Illegal character in remote filename: {}",
@@ -612,5 +648,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_sanitize_terminal_text_blocks_ansi_and_osc_escapes() {
+        let malicious =
+            "Host\x1b]52;c;ZWNobyBwd25lZA==\x07\x1b[2J\r\nForgedLog\u{009b}31m_Kesäloma";
+        let clean = sanitize_terminal_text(malicious);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\u{009b}'));
+        assert!(clean.contains("Kesäloma"));
+
+        let base = PathBuf::from("/tmp/dl");
+        assert!(sanitize_client_relative_path(&base, "evil\x1b[31m.txt").is_err());
     }
 }

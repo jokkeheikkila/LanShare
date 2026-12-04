@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 pub const DEFAULT_TCP_PORT: u16 = 22222;
 pub const DEFAULT_UDP_PORT: u16 = 22223;
 pub const MIN_SECRET_LEN: usize = 10;
+pub const UDP_MAX_CLOCK_SKEW_SECS: u64 = 90;
 pub const BEACON_MAGIC: &str = "LANSHARE_BEACON_V3";
 pub const PROBE_MAGIC: &str = "LANSHARE_PROBE_V3";
 pub const REVERSE_MAGIC: &str = "LANSHARE_REVCONN_V3";
@@ -61,25 +63,32 @@ impl DiscoveryBeacon {
 pub struct DiscoveryProbe {
     pub magic: String,
     pub nonce: [u8; 16],
+    #[serde(default)]
+    pub timestamp_secs: u64,
     pub ring_tag: Vec<u8>,
 }
 
 impl DiscoveryProbe {
     pub fn new(secret: &str) -> Self {
         let nonce: [u8; 16] = crate::network::random_bytes();
-        let ring_tag = crate::network::compute_ring_probe_tag(PROBE_MAGIC, &nonce, secret);
+        let timestamp_secs = crate::network::current_unix_secs();
+        let ring_tag =
+            crate::network::compute_ring_probe_tag(PROBE_MAGIC, &nonce, timestamp_secs, secret);
         Self {
             magic: PROBE_MAGIC.to_string(),
             nonce,
+            timestamp_secs,
             ring_tag,
         }
     }
 
     pub fn verify(&self, secret: &str) -> bool {
         self.magic == PROBE_MAGIC
+            && crate::network::is_fresh_udp_timestamp(self.timestamp_secs)
             && crate::network::verify_ring_probe_tag(
                 PROBE_MAGIC,
                 &self.nonce,
+                self.timestamp_secs,
                 secret,
                 &self.ring_tag,
             )
@@ -87,10 +96,48 @@ impl DiscoveryProbe {
 }
 
 /// Inner encrypted metadata of a V3 `ReverseConnectRequest`.
+/// Binds `timestamp_secs`, `client_ip`, and `target_ip` inside the ChaCha20-Poly1305 ciphertext
+/// to defeat passive UDP packet replay and source-IP spoofing across hosts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReverseConnectPayload {
     pub client_name: String,
     pub tcp_port: u16,
+    #[serde(default)]
+    pub timestamp_secs: u64,
+    #[serde(default)]
+    pub client_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub target_ip: Option<IpAddr>,
+}
+
+impl ReverseConnectPayload {
+    /// Verifies that the authenticated payload's `client_ip` and `target_ip` match the actual
+    /// packet source IP and one of this host's local LAN/loopback addresses.
+    pub fn matches_endpoints(&self, packet_src_ip: IpAddr, local_host_ips: &[String]) -> bool {
+        if let Some(expected_client) = self.client_ip {
+            let same_ip = expected_client == packet_src_ip
+                || (expected_client.is_loopback() && packet_src_ip.is_loopback());
+            if !same_ip {
+                return false;
+            }
+        }
+        if let Some(expected_target) = self.target_ip {
+            if expected_target.is_loopback() {
+                if !packet_src_ip.is_loopback() {
+                    return false;
+                }
+            } else {
+                let target_str = expected_target.to_string();
+                let matches_local = local_host_ips.iter().any(|ip| ip == &target_str)
+                    || crate::network::detect_outbound_ip_for(packet_src_ip)
+                        == Some(expected_target);
+                if !matches_local {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Authenticated and AEAD-encrypted UDP request sent by a client when direct TCP connection to a
@@ -108,6 +155,34 @@ impl ReverseConnectRequest {
         let payload = ReverseConnectPayload {
             client_name,
             tcp_port,
+            timestamp_secs: crate::network::current_unix_secs(),
+            client_ip: None,
+            target_ip: None,
+        };
+        let plain = serde_json::to_vec(&payload).expect("serialize ReverseConnectPayload");
+        let (nonce, ciphertext) =
+            crate::network::seal_discovery_payload(REVERSE_MAGIC, &plain, secret);
+        Self {
+            magic: REVERSE_MAGIC.to_string(),
+            nonce,
+            ciphertext,
+        }
+    }
+
+    pub fn new_for_target(
+        client_name: String,
+        tcp_port: u16,
+        target_ip: IpAddr,
+        secret: &str,
+    ) -> Self {
+        let client_ip = crate::network::detect_outbound_ip_for(target_ip)
+            .filter(crate::security::is_private_lan_ip);
+        let payload = ReverseConnectPayload {
+            client_name,
+            tcp_port,
+            timestamp_secs: crate::network::current_unix_secs(),
+            client_ip,
+            target_ip: Some(target_ip),
         };
         let plain = serde_json::to_vec(&payload).expect("serialize ReverseConnectPayload");
         let (nonce, ciphertext) =
@@ -130,7 +205,9 @@ impl ReverseConnectRequest {
             secret,
         )?;
         let payload: ReverseConnectPayload = serde_json::from_slice(&plain).ok()?;
-        if payload.tcp_port == 0 {
+        if payload.tcp_port < 1024
+            || !crate::network::is_fresh_udp_timestamp(payload.timestamp_secs)
+        {
             return None;
         }
         Some(payload)
@@ -179,8 +256,13 @@ pub struct HandshakeResponse {
 pub enum ClientCommand {
     /// List directory contents at `subpath` (relative to shared root, empty for root).
     ListDirectory { subpath: String },
-    /// Request to download a single file at `subpath` with optional resume offset.
-    DownloadFile { subpath: String, resume_offset: u64 },
+    /// Request to download a single file at `subpath` with optional resume offset and prefix SHA-256.
+    DownloadFile {
+        subpath: String,
+        resume_offset: u64,
+        #[serde(default)]
+        resume_sha256: Option<[u8; 32]>,
+    },
     /// Request recursive manifest of a directory at `subpath` to download entire folder.
     GetDirectoryManifest { subpath: String },
 }
@@ -207,6 +289,8 @@ pub enum ServerCommandResponse {
         start_offset: u64,
         #[serde(default)]
         has_digest_trailer: bool,
+        #[serde(default)]
+        full_file_digest: bool,
     },
     Error {
         message: String,

@@ -13,11 +13,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "LanShare Contributors"
+            VALUE "CompanyName", "Jokke Heikkilä"
             VALUE "FileDescription", "LanShare - Encrypted Peer-to-Peer LAN File Sharing"
             VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "lanshare"
-            VALUE "LegalCopyright", "MIT License"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Jokke Heikkilä (MIT License)"
             VALUE "OriginalFilename", "lanshare.exe"
             VALUE "ProductName", "LanShare"
             VALUE "ProductVersion", "1.2.0.0"

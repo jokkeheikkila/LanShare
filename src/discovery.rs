@@ -14,8 +14,6 @@ use crate::security::is_private_lan_ip;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,6 +24,8 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const MAX_CACHED_BEACONS: usize = 1024;
+const MAX_BEACONS_PER_IP: usize = 8;
+const MAX_UDP_PACKET_BYTES: usize = 1024;
 const BEACON_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// A beacon received from the network (AEAD-encrypted until decrypted with a Share-Ring secret).
@@ -149,20 +149,18 @@ impl DiscoveryService {
         )
         .ok()?;
         let _ = socket.set_reuse_address(true);
-        #[cfg(unix)]
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "solaris",
+                target_os = "illumos",
+                target_os = "cygwin",
+                target_os = "nuttx",
+                target_os = "wasi"
+            ))
+        ))]
         {
-            let optval: libc::c_int = 1;
-            // SAFETY: `socket` is a valid open file descriptor owned by this scope,
-            // and `optval` points to an initialized `c_int` of `size_of_val(&optval)` bytes.
-            unsafe {
-                let _ = libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_REUSEPORT,
-                    &optval as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&optval) as libc::socklen_t,
-                );
-            }
+            let _ = socket.set_reuse_port(true);
         }
         let _ = socket.set_broadcast(true);
         let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_UDP_PORT);
@@ -202,7 +200,11 @@ impl DiscoveryService {
     }
 
     fn handle_packet(&self, data: &[u8], src: SocketAddr) {
-        if !is_private_lan_ip(&src.ip()) || src.port() < 1024 {
+        if data.is_empty()
+            || data.len() > MAX_UDP_PACKET_BYTES
+            || !is_private_lan_ip(&src.ip())
+            || src.port() < 1024
+        {
             return;
         }
         let Ok(header) = serde_json::from_slice::<MagicOnly>(data) else {
@@ -217,15 +219,38 @@ impl DiscoveryService {
                     }
                     let mut map = lock_mutex(&self.beacons);
                     let key = (src.ip(), src.port());
-                    if !map.contains_key(&key) && map.len() >= MAX_CACHED_BEACONS {
-                        map.retain(|_, b| b.received_at.elapsed() < BEACON_CACHE_TTL);
+                    if !map.contains_key(&key) {
+                        // Enforce per-IP quota first so a single noisy/rogue LAN host sending from
+                        // many ephemeral source ports cannot evict other legitimate hosts' beacons.
+                        let ip_count = map.keys().filter(|(ip, _)| *ip == src.ip()).count();
+                        if ip_count >= MAX_BEACONS_PER_IP {
+                            map.retain(|(ip, _), b| {
+                                *ip != src.ip() || b.received_at.elapsed() < BEACON_CACHE_TTL
+                            });
+                            let ip_count_after =
+                                map.keys().filter(|(ip, _)| *ip == src.ip()).count();
+                            if ip_count_after >= MAX_BEACONS_PER_IP {
+                                if let Some(oldest_for_ip) = map
+                                    .iter()
+                                    .filter(|((ip, _), _)| *ip == src.ip())
+                                    .min_by_key(|(_, b)| b.received_at)
+                                    .map(|(k, _)| *k)
+                                {
+                                    map.remove(&oldest_for_ip);
+                                }
+                            }
+                        }
+
                         if map.len() >= MAX_CACHED_BEACONS {
-                            if let Some(oldest_key) = map
-                                .iter()
-                                .min_by_key(|(_, b)| b.received_at)
-                                .map(|(k, _)| *k)
-                            {
-                                map.remove(&oldest_key);
+                            map.retain(|_, b| b.received_at.elapsed() < BEACON_CACHE_TTL);
+                            if map.len() >= MAX_CACHED_BEACONS {
+                                if let Some(oldest_key) = map
+                                    .iter()
+                                    .min_by_key(|(_, b)| b.received_at)
+                                    .map(|(k, _)| *k)
+                                {
+                                    map.remove(&oldest_key);
+                                }
                             }
                         }
                     }
@@ -526,5 +551,33 @@ mod tests {
         )
         .into();
         assert!(svc.has_verified_beacon(last_ip, 22222, "lan-party-secret"));
+    }
+
+    #[test]
+    fn test_single_rogue_ip_cannot_evict_other_peers_beacons() {
+        let svc = service().expect("discovery service should start");
+        let legit_ip: IpAddr = Ipv4Addr::new(192, 168, 50, 10).into();
+        let legit_beacon = DiscoveryBeacon::new("LegitPeer".to_string(), 22222, "good-ring-secret");
+        svc.handle_packet(
+            &serde_json::to_vec(&legit_beacon).unwrap(),
+            SocketAddr::new(legit_ip, 22223),
+        );
+        assert!(svc.has_verified_beacon(legit_ip, 22222, "good-ring-secret"));
+
+        // Single rogue IP floods 1,200 bogus beacons from distinct ephemeral UDP ports
+        let rogue_ip: IpAddr = Ipv4Addr::new(192, 168, 50, 250).into();
+        let bogus = DiscoveryBeacon::new("Spammer".to_string(), 22222, "spammer-secret");
+        let bogus_bytes = serde_json::to_vec(&bogus).unwrap();
+        for p in 0..1200u16 {
+            svc.handle_packet(&bogus_bytes, SocketAddr::new(rogue_ip, 20_000 + p));
+        }
+
+        // Legitimate peer's beacon remains intact and rogue IP is capped at MAX_BEACONS_PER_IP
+        assert!(svc.has_verified_beacon(legit_ip, 22222, "good-ring-secret"));
+        let rogue_entries = lock_mutex(&svc.beacons)
+            .keys()
+            .filter(|(ip, _)| *ip == rogue_ip)
+            .count();
+        assert!(rogue_entries <= MAX_BEACONS_PER_IP);
     }
 }

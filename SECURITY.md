@@ -4,6 +4,7 @@
 
 | Version | Supported |
 | ------- | --------- |
+| 1.2.x   | Yes       |
 | 1.1.x   | Yes       |
 | 1.0.x   | Yes       |
 | < 1.0.0 | No        |
@@ -22,11 +23,28 @@ You can expect an acknowledgment and initial triage update before any fix is pub
 
 ## Security Model & Threat Assumptions
 
-- **Local-Network Scope**: LanShare rejects connections to public/non-private IP addresses and is designed strictly for trusted/isolated local networks (LAN).
-- **Authenticated Discovery & Mutual TLS (V2)**:
-  - Share-Ring secrets require at least **10 characters** and derive independent subkeys via PBKDF2-HMAC-SHA256 (`100,000` rounds, domain-separated salts) for UDP discovery beacons, TLS SPKI pinning/client identity proofs, and handshake authentication.
-  - UDP discovery payloads expose only opaque random nonces and HMAC tags; host IPs are taken from verified network packets rather than untrusted payload lists.
-- **File & Transfer Integrity**:
-  - Remote paths undergo strict client-side sanitization (blocking path traversal, Windows reserved names, trailing dots/spaces, and symlinks/reparse points) and `O_NOFOLLOW` checks on supported Unix systems.
-  - Streamed file chunks include per-transfer SHA-256 verification and strict byte-count/resume-offset validation.
-- **Automation Best Practices**: Prefer `--secret-env <VAR>` or `--secret-stdin` over `-s`/`--secret <SECRET>` so secrets do not appear in process listings or shell history.
+- **Local-Network Scope**: LanShare rejects connections to public/non-private IP addresses and is designed strictly for private LANs and private overlay networks (`100.64.0.0/10`, `fc00::/7`). It is a peer-to-peer shared-secret tool and does not provide individual user accounts, SSO/RBAC, or centralized enterprise SIEM governance.
+- **Encrypted V3 Discovery & Replay Protection**:
+  - Share-Ring secrets require at least **10 characters** and derive independent subkeys via **PBKDF2-HMAC-SHA256** (`100,000` rounds, domain-separated salts), held in `zeroize`-protected memory buffers and indexed only by salted SHA-256 lookup digests.
+  - V3 UDP discovery beacons and reverse-connect requests encrypt their metadata (`host_name`, `port`, `client_name`, `tcp_port`) with **ChaCha20-Poly1305** AEAD so passive LAN observers see zero plaintext hostnames or ports.
+  - Discovery probes and reverse-connect requests bind Unix epoch timestamps (`±90s` freshness window) and endpoint IP addresses (`client_ip`, `target_ip`) with time-bounded nonce replay caches and per-IP beacon cache quotas (`MAX_BEACONS_PER_IP = 8`).
+- **Mutual TLS 1.3 & Session Pinning**:
+  - All browsing and file transfers use **TLS 1.3** (`rustls 0.23` + `ring`, TLS 1.2 disabled) with domain-separated RFC 8446 TLS keying material exporters (`EXPORTER-lanshare-auth-v1` and `EXPORTER-lanshare-server-auth-v1`) verified in constant time via HMAC-SHA256.
+  - Active transfers pin the remote host's leaf certificate SHA-256 fingerprint across DHCP IP reassignments.
+- **File, Transfer & Terminal Integrity**:
+  - Remote and local paths enforce strict sanitization (blocking `..` traversal, control characters, Windows reserved device names, trailing dots/spaces, and symlinks/reparse points) plus `O_NOFOLLOW` (Unix) and `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) handle verification.
+  - Downloads stream into `<filename>.lanshare.part` staging files with **whole-file SHA-256** verification (including cryptographic prefix/existing-file verification before resuming or skipping) and atomic rename upon completion.
+  - All peer-supplied strings and disk log entries strip ASCII C0/DEL and Unicode C1 control characters to prevent ANSI/OSC terminal escape injection and log forging.
+- **Automation Best Practices**: Prefer `--secret-env <VAR>`, `LANSHARE_SECRET`, or `--secret-stdin` over `-s`/`--secret <SECRET>` so secrets do not appear in process listings or shell history.
+
+## Verifying Release Downloads
+
+Every tagged GitHub Release publishes `SHA256SUMS.txt` alongside cryptographic **GitHub SLSA Build Provenance** attestations (and SignPath Authenticode signatures on Windows once configured):
+
+```bash
+# 1. Verify SHA-256 checksum
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# 2. Verify cryptographic GitHub Actions SLSA build provenance
+gh attestation verify lanshare-gui-linux-x64 --repo jokkeheikkila/LanShare
+```

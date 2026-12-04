@@ -62,7 +62,7 @@ Download the latest portable binaries directly from **[GitHub Releases](https://
 * **Windows (x64)**: `lanshare-gui-windows-x64.exe` (GUI) and `lanshare-cli-windows-x64.exe` (TUI & CLI) — portable, zero external DLLs.
 * **Linux (x64)**: `lanshare-gui-linux-x64` (GUI) and `lanshare-cli-linux-x64` (TUI & CLI) — X11 & Wayland, built against Ubuntu 22.04 `glibc` for broad distro compatibility.
 
-*(Binaries are built automatically by [GitHub Actions](.github/workflows/build.yml). On Linux, run `chmod +x lanshare-gui-linux-x64 lanshare-cli-linux-x64` before launching.)*
+*(Binaries are built automatically by [GitHub Actions](.github/workflows/build.yml) with `SHA256SUMS.txt` checksums and cryptographic SLSA build provenance verifiable via `gh attestation verify <file> --repo jokkeheikkila/LanShare`. On Linux, run `chmod +x lanshare-gui-linux-x64 lanshare-cli-linux-x64` before launching.)*
 
 ---
 
@@ -226,9 +226,9 @@ If your tailnet restricts traffic in [Tailscale Access Controls](https://login.t
 LanShare is designed to stay simple to run while keeping both host and downloader safe on shared local networks:
 
 * **Strictly Read-Only by Design**: The protocol only supports listing shared items and streaming existing files. There is no upload, rename, overwrite, delete, or remote-command endpoint.
-* **Zero-Plaintext Secret Authentication**: Your Share-Ring secret (minimum 10 characters) never crosses the network. Keys are derived with **PBKDF2-HMAC-SHA256** (`100,000` rounds), and every connection uses an in-memory ephemeral **TLS 1.3 / 1.2** session (`rustls` + `ring`) with mutual channel-bound verification.
-* **Resumable & Verified Transfers**: Files stream in 64 KB chunks over TLS with strict byte-offset resume and end-of-stream **SHA-256** checksum verification.
-* **Path & Symlink Protection**: Hosts cannot accidentally share filesystem roots, OS folders, or home directories, and both host and client block `..` traversal, Windows reserved device names, and symlink/junction escapes.
+* **Zero-Plaintext Secret Authentication**: Your Share-Ring secret (minimum 10 characters) never crosses the network. Keys are derived with **PBKDF2-HMAC-SHA256** (`100,000` rounds, protected in memory with `zeroize`), UDP discovery beacons are encrypted with **ChaCha20-Poly1305** AEAD, and every connection uses an in-memory ephemeral **TLS 1.3** session (`rustls` + `ring`) with mutual channel-bound verification.
+* **Atomic, Resumable & Verified Transfers**: Files stream in 64 KB chunks over TLS 1.3 into `.lanshare.part` staging files with cryptographically verified byte-offset resume, whole-file **SHA-256** checksum verification (including pre-existing files), and atomic rename on completion.
+* **Path, Symlink & Terminal Protection**: Hosts cannot accidentally share filesystem roots, OS folders, or home directories; both host and client block `..` traversal, Windows reserved device names, and symlink/junction escapes (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`); and terminal/log outputs strip control and ANSI escape sequences.
 * **Private Networks Only**: Connections are restricted to private LAN, loopback/link-local, and WireGuard/Tailscale (`100.64.0.0/10`, `fc00::/7`) ranges—no UPnP, NAT-PMP, or cloud relays. Repeated failed logins are automatically rate-limited, and the server caps concurrent connections at 64 clients.
 * **Zero-Config Firewall Traversal**: Uses lightweight LAN discovery on **UDP `22223`** and encrypted transfers on **TCP `22222`** (with automatic free-port fallback and outbound reverse-TCP callbacks so desktop firewalls work without root/admin rights).
 

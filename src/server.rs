@@ -5,7 +5,7 @@ use crate::network::{
 };
 use crate::protocol::*;
 use crate::security::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -24,6 +24,9 @@ pub const MAX_CONCURRENT_CLIENTS: usize = 64;
 pub const MAX_DIRECTORY_LISTING_ENTRIES: usize = 100_000;
 pub const MANIFEST_BATCH_FILES: usize = 25_000;
 pub const MAX_RATE_LIMIT_ENTRIES: usize = 1_024;
+const MAX_SEEN_UDP_NONCES: usize = 2_048;
+const UDP_NONCE_TTL: Duration = Duration::from_secs(180);
+const MAX_CONCURRENT_PROBE_REPLIES: usize = 32;
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn write_server_response_frame<W: tokio::io::AsyncWrite + Unpin>(
@@ -73,14 +76,7 @@ async fn record_failed_attempt(
 }
 
 fn open_file_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
+    crate::security::open_file_readonly_nofollow(path)
 }
 
 #[derive(Debug, Clone)]
@@ -381,7 +377,7 @@ pub async fn start_server(
     let is_running = Arc::new(AtomicBool::new(true));
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let password_arc = Arc::new(password.clone());
+    let password_arc = Arc::new(zeroize::Zeroizing::new(password.clone()));
     let is_running_clone = is_running.clone();
 
     // Concurrency limiter (max 64 simultaneous client connections)
@@ -421,9 +417,12 @@ pub async fn start_server(
     let udp_active_downloads = active_downloads.clone();
     let udp_active_folder_downloads = active_folder_downloads.clone();
     let udp_active_uploads = active_uploads.clone();
+    let probe_reply_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBE_REPLIES));
 
     tokio::spawn(async move {
-        let mut seen_rev_nonces: VecDeque<[u8; 12]> = VecDeque::with_capacity(32);
+        let mut seen_rev_nonces: HashMap<[u8; 12], Instant> = HashMap::new();
+        let mut seen_probe_nonces: HashMap<[u8; 16], (IpAddr, Instant, u8)> = HashMap::new();
+        let beacon_secret = zeroize::Zeroizing::new(beacon_secret);
         let mut next_broadcast = Instant::now();
 
         while beacon_running.load(Ordering::Relaxed) {
@@ -470,6 +469,40 @@ pub async fn start_server(
                     match pkt {
                         crate::discovery::ControlPacket::Probe(probe, src) => {
                             if probe.verify(&beacon_secret) {
+                                // Deduplicate / block probe replays and cross-IP spoofing
+                                if seen_probe_nonces.len() >= MAX_SEEN_UDP_NONCES {
+                                    seen_probe_nonces
+                                        .retain(|_, (_, seen_at, _)| seen_at.elapsed() < UDP_NONCE_TTL);
+                                }
+                                let allow_probe = if let Some((first_ip, seen_at, count)) =
+                                    seen_probe_nonces.get_mut(&probe.nonce)
+                                {
+                                    if *first_ip == src.ip()
+                                        && seen_at.elapsed() < Duration::from_secs(5)
+                                        && *count < 2
+                                    {
+                                        *count += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if seen_probe_nonces.len() < MAX_SEEN_UDP_NONCES {
+                                    seen_probe_nonces
+                                        .insert(probe.nonce, (src.ip(), Instant::now(), 1));
+                                    true
+                                } else {
+                                    false
+                                };
+                                if !allow_probe {
+                                    continue;
+                                }
+
+                                let Ok(probe_permit) =
+                                    probe_reply_limiter.clone().try_acquire_owned()
+                                else {
+                                    continue;
+                                };
+
                                 let reply = DiscoveryBeacon::new(
                                     host_name.clone(),
                                     port,
@@ -481,6 +514,7 @@ pub async fn start_server(
                                         let jitter_byte = crate::network::random_bytes::<1>()[0];
                                         let delay_ms = 20 + (u64::from(jitter_byte) % 131);
                                         tokio::spawn(async move {
+                                            let _permit = probe_permit;
                                             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                             svc.send_from_both(&reply_bytes, src);
                                             if src.port() != DEFAULT_UDP_PORT {
@@ -513,18 +547,29 @@ pub async fn start_server(
                                 continue;
                             };
 
+                            let current_host_ips = crate::network::get_all_local_lan_ips();
+                            if !rev_payload.matches_endpoints(peer_ip, &current_host_ips) {
+                                record_failed_attempt(&udp_failed, peer_ip).await;
+                                continue;
+                            }
+
                             if let Some(svc) = crate::discovery::service() {
                                 svc.record_authenticated_peer_addr(src);
                             }
 
-                            // Deduplicate retries of the same ReverseConnectRequest nonce
-                            if seen_rev_nonces.contains(&rev_req.nonce) {
+                            // Deduplicate retries / block replays of ReverseConnectRequest nonces across TTL window
+                            if seen_rev_nonces.len() >= MAX_SEEN_UDP_NONCES {
+                                seen_rev_nonces.retain(|_, t| t.elapsed() < UDP_NONCE_TTL);
+                            }
+                            if let Some(seen_at) = seen_rev_nonces.get(&rev_req.nonce) {
+                                if seen_at.elapsed() < UDP_NONCE_TTL {
+                                    continue;
+                                }
+                            }
+                            if seen_rev_nonces.len() >= MAX_SEEN_UDP_NONCES {
                                 continue;
                             }
-                            if seen_rev_nonces.len() >= 32 {
-                                seen_rev_nonces.pop_front();
-                            }
-                            seen_rev_nonces.push_back(rev_req.nonce);
+                            seen_rev_nonces.insert(rev_req.nonce, Instant::now());
 
                             let Ok(permit) = udp_limiter.clone().try_acquire_owned() else {
                                 continue;
@@ -768,7 +813,7 @@ async fn run_client_session(
     peer_addr: SocketAddr,
     acceptor: TlsAcceptor,
     registry: Arc<std::sync::RwLock<SharedFolderRegistry>>,
-    pwd: Arc<String>,
+    pwd: Arc<zeroize::Zeroizing<String>>,
     client_log: UnboundedSender<ServerLogEvent>,
     failed_attempts: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     client_shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -1251,6 +1296,7 @@ where
             ClientCommand::DownloadFile {
                 subpath,
                 resume_offset,
+                resume_sha256,
             } => {
                 let resolved = {
                     let reg = rw_read(registry);
@@ -1278,7 +1324,8 @@ where
 
                         let file_name = file_path
                             .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
+                            .map(|s| crate::security::sanitize_terminal_text(&s.to_string_lossy()))
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "file".to_string());
 
                         let std_file = match open_file_nofollow(&file_path) {
@@ -1293,14 +1340,57 @@ where
                         };
                         let total_size = std_file.metadata().map(|m| m.len()).unwrap_or(meta.len());
 
-                        // Determine start offset (validate against file bounds)
-                        let start_offset = if resume_offset <= total_size {
-                            resume_offset
+                        let mut file = File::from_std(std_file);
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+
+                        // Determine start offset and verify prefix/full SHA-256 when resuming or checking existing file
+                        let mut start_offset = if resume_offset == 0 || resume_offset > total_size {
+                            0
+                        } else if resume_offset == total_size && resume_sha256.is_none() {
+                            // Never skip a pre-existing file based on size alone without digest verification
+                            0
                         } else {
-                            0 // Invalid offset, restart from 0
+                            let mut prefix_rem = resume_offset;
+                            let mut prefix_ok = true;
+                            while prefix_rem > 0 {
+                                if *shutdown_rx.borrow() {
+                                    let _ = stream.shutdown().await;
+                                    return Ok(());
+                                }
+                                let chunk = prefix_rem.min(buffer.len() as u64) as usize;
+                                let n = file.read(&mut buffer[..chunk]).await?;
+                                if n == 0 {
+                                    prefix_ok = false;
+                                    break;
+                                }
+                                hasher.update(&buffer[..n]);
+                                prefix_rem -= n as u64;
+                            }
+                            if !prefix_ok {
+                                0
+                            } else if let Some(expected_prefix) = resume_sha256 {
+                                let actual_prefix = hasher.clone().finish();
+                                if actual_prefix.as_ref() == expected_prefix {
+                                    resume_offset
+                                } else {
+                                    0
+                                }
+                            } else {
+                                resume_offset
+                            }
                         };
+
+                        if start_offset == 0 && resume_offset > 0 {
+                            hasher = ring::digest::Context::new(&ring::digest::SHA256);
+                            if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+                                start_offset = 0;
+                            }
+                        }
+
                         let remaining_size = total_size - start_offset;
                         let has_digest_trailer = remaining_size > 0;
+                        let full_file_digest = has_digest_trailer;
 
                         let resp = ServerCommandResponse::DownloadReady {
                             file_name: file_name.clone(),
@@ -1308,6 +1398,7 @@ where
                             total_size,
                             start_offset,
                             has_digest_trailer,
+                            full_file_digest,
                         };
                         write_server_response_frame(stream, &resp).await?;
 
@@ -1349,14 +1440,7 @@ where
                             );
                         }
 
-                        let mut file = File::from_std(std_file);
-                        if start_offset > 0 {
-                            file.seek(std::io::SeekFrom::Start(start_offset)).await?;
-                        }
-
-                        let mut buffer = vec![0u8; 64 * 1024];
                         let mut remaining = remaining_size;
-                        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
                         let mut last_progress_update = Instant::now();
                         let mut last_sample_time = Instant::now();
                         let mut last_sample_bytes = 0u64;
@@ -1735,6 +1819,7 @@ mod tests {
         let req_a = serde_json::to_vec(&ClientCommand::DownloadFile {
             subpath: format!("{}/big_a.bin", alias_a),
             resume_offset: 0,
+            resume_sha256: None,
         })
         .unwrap();
         write_frame(&mut client_stream_a, &req_a).await.unwrap();
@@ -1798,6 +1883,7 @@ mod tests {
         let req_b = serde_json::to_vec(&ClientCommand::DownloadFile {
             subpath: format!("{}/small_b.bin", alias_b),
             resume_offset: 0,
+            resume_sha256: None,
         })
         .unwrap();
         write_frame(&mut client_stream_b, &req_b).await.unwrap();

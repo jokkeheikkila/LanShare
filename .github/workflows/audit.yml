@@ -35,5 +35,5 @@ jobs:
       - name: Install cargo-audit
         run: cargo install --locked cargo-audit
 
-      - name: Run cargo audit
-        run: cargo audit
+      - name: Run cargo audit (vulnerabilities & unmaintained crates)
+        run: cargo audit --deny warnings
