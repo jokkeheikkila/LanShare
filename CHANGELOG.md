@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-04
+
+### Fixed
+- **Windows `VERSIONINFO` UTF-8 Encoding**: Added `#pragma code_page(65001)` to `assets/lanshare.rc` so non-ASCII characters (`Jokke Heikkilä`) encode properly into UTF-16LE instead of Windows-1252 mojibake.
+- **Release Profile & AV False-Positive Mitigation**: Switched `[profile.release]` in `Cargo.toml` from `opt-level = "z"` / `strip = true` / `panic = "abort"` to standard `opt-level = 3` and `lto = "thin"`, resolving heuristic false positives on Windows release binaries.
+- **`rustls` Deprecation Warning**: Centralized `install_default_tls_provider()` in `src/network.rs` for `rustls 0.23.47+` while keeping `ring`.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added
@@ -110,7 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Direct IP Connect support for Tailscale (`100.64.0.0/10`) and private LAN/ULA subnets, plus offline `--test` simulated multi-peer mode.
 - Read-only path validation, symlink/`O_NOFOLLOW` protection, `--secret-env` / `--secret-stdin` secret loading, and bounded OS-standard log rotation.
 
-[Unreleased]: https://github.com/jokkeheikkila/LanShare/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/jokkeheikkila/LanShare/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/jokkeheikkila/LanShare/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/jokkeheikkila/LanShare/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jokkeheikkila/LanShare/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/jokkeheikkila/LanShare/compare/v1.1.1...v1.1.2
