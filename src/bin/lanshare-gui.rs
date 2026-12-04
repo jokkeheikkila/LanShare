@@ -29,8 +29,7 @@ fn print_help() {
 }
 
 fn main() -> eframe::Result<()> {
-    // Install Ring crypto provider for Rustls 0.23
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lanshare::network::install_default_tls_provider();
 
     let mut test_mode = false;
     let mut secret: Option<String> = None;

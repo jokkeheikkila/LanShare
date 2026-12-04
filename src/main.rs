@@ -18,7 +18,7 @@ fn resolve_secret_or_exit(secret: Option<String>) -> String {
 }
 
 fn main() -> std::io::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lanshare::network::install_default_tls_provider();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-s" || a == "--secret") {

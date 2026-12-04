@@ -1603,7 +1603,7 @@ mod tests {
 
     #[test]
     fn test_cli_end_to_end_host_ls_and_multi_download() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let base = std::env::current_dir()

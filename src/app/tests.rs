@@ -1232,7 +1232,7 @@ fn test_download_header_row_baseline_and_icon_alignment() {
 
 #[test]
 fn test_cancel_download_removes_from_queue_and_autostart_sharing() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::network::install_default_tls_provider();
     let mut app = create_test_app();
     app.secret_confirmed = true;
     app.ring_secret = "secret1234".to_string();

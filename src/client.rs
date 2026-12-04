@@ -2045,7 +2045,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_to_host_rejects_rogue_server_without_valid_token() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let (certs, key) = generate_ephemeral_tls().unwrap();
         let server_cfg = Arc::new(make_server_tls_config(certs, key).unwrap());
 
@@ -2075,7 +2075,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reverse_tcp_firewall_traversal() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let (certs, key) = generate_ephemeral_tls().unwrap();
         let server_cfg = Arc::new(make_server_tls_config(certs, key).unwrap());
         let secret = "firewall-test-secret";
@@ -2126,7 +2126,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_download_rejects_corrupted_digest_and_bad_resume_offset() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let test_dir = std::env::temp_dir().join(format!("lanshare_cli_dl_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_dir);
         std::fs::create_dir_all(&test_dir).unwrap();
@@ -2243,7 +2243,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_indefinite_wait_recovers_after_outage_and_resumes() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let test_dir =
             std::env::temp_dir().join(format!("lanshare_cli_wait_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_dir);
@@ -2408,7 +2408,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_aborts_on_cancel_and_wrong_secret_fails_fast() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
 
         // 1. Offline port with indefinite policy aborts immediately on cancel_tx
         let temp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2521,7 +2521,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_to_host_routes_reverse_tcp_to_peer_udp_control_port() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let (certs, key) = generate_ephemeral_tls().unwrap();
         let server_cfg = Arc::new(make_server_tls_config(certs, key).unwrap());
         let secret = "multi-instance-diff-key";
@@ -2596,7 +2596,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_direct_ip_without_verified_beacon_skips_reverse_tcp() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unadvertised_port = probe_listener.local_addr().unwrap().port();
         drop(probe_listener);
@@ -2621,7 +2621,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_preexisting_corrupted_same_size_file_is_detected_and_overwritten() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::network::install_default_tls_provider();
         let base = std::env::current_dir()
             .unwrap_or_else(|_| std::env::temp_dir())
             .join("target");

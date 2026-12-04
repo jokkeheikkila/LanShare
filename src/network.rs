@@ -215,6 +215,15 @@ pub fn is_fresh_udp_timestamp(timestamp_secs: u64) -> bool {
         && current_unix_secs().abs_diff(timestamp_secs) <= crate::protocol::UDP_MAX_CLOCK_SKEW_SECS
 }
 
+/// Installs the process-default `ring`-backed `rustls` crypto provider.
+/// LanShare intentionally uses `ring` (avoiding `aws-lc-sys`/CMake build requirements);
+/// `rustls 0.23.47+` marks `ring::default_provider` deprecated only because `ring` does not
+/// include post-quantum key exchange, which is acceptable for ephemeral LAN TLS 1.3.
+#[allow(deprecated)]
+pub fn install_default_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Computes the SHA-256 fingerprint of the remote peer's leaf TLS certificate, if present.
 pub fn peer_certificate_sha256<Data>(conn: &rustls::ConnectionCommon<Data>) -> Option<[u8; 32]> {
     let cert = conn.peer_certificates()?.first()?;
@@ -1037,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mutual_tls_auth_tokens_and_domain_separation() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_tls_provider();
         let (certs, key) = generate_ephemeral_tls().unwrap();
         let server_cfg = Arc::new(make_server_tls_config(certs, key).unwrap());
         let client_cfg = Arc::new(make_client_tls_config());
