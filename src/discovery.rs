@@ -76,6 +76,24 @@ pub fn service() -> Option<&'static DiscoveryService> {
 }
 
 impl DiscoveryService {
+    #[cfg(test)]
+    fn new_isolated_for_test() -> Self {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind test udp socket");
+        let port = sock.local_addr().unwrap().port();
+        let control_sock = sock.try_clone().expect("clone test udp socket");
+        Self {
+            send_sock: sock,
+            local_port: port,
+            control_sock,
+            control_port: port,
+            beacons: Mutex::new(HashMap::new()),
+            recent_ips: Mutex::new(HashMap::new()),
+            recent_addrs: Mutex::new(HashMap::new()),
+            server: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
     fn spawn_recv_thread(name: &str, recv_sock: UdpSocket) -> Option<()> {
         std::thread::Builder::new()
             .name(name.into())
@@ -526,7 +544,7 @@ mod tests {
 
     #[test]
     fn test_discovery_cache_evicts_oldest_when_at_capacity() {
-        let svc = service().expect("discovery service should start");
+        let svc = DiscoveryService::new_isolated_for_test();
         let beacon = DiscoveryBeacon::new("LanPartyHost".to_string(), 22222, "lan-party-secret");
         let bytes = serde_json::to_vec(&beacon).unwrap();
 
@@ -555,7 +573,7 @@ mod tests {
 
     #[test]
     fn test_single_rogue_ip_cannot_evict_other_peers_beacons() {
-        let svc = service().expect("discovery service should start");
+        let svc = DiscoveryService::new_isolated_for_test();
         let legit_ip: IpAddr = Ipv4Addr::new(192, 168, 50, 10).into();
         let legit_beacon = DiscoveryBeacon::new("LegitPeer".to_string(), 22222, "good-ring-secret");
         svc.handle_packet(
