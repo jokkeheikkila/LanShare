@@ -39,7 +39,7 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           cargo fmt --check
-          cargo clippy --all-targets --all-features -- -D warnings -W clippy::undocumented_unsafe_blocks
+          CARGO_TARGET_DIR=target/clippy cargo clippy --all-targets --all-features -- -D warnings -W clippy::undocumented_unsafe_blocks
           cargo test --locked
           cargo build --release --locked
 
@@ -99,7 +99,7 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           cargo fmt --check
-          cargo clippy --all-targets --all-features -- -D warnings -W clippy::undocumented_unsafe_blocks
+          CARGO_TARGET_DIR=target/clippy cargo clippy --all-targets --all-features -- -D warnings -W clippy::undocumented_unsafe_blocks
           cargo test --locked
           cargo build --release --locked
 
