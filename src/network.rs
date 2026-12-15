@@ -224,6 +224,11 @@ pub fn install_default_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+#[allow(deprecated)]
+fn ring_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Computes the SHA-256 fingerprint of the remote peer's leaf TLS certificate, if present.
 pub fn peer_certificate_sha256<Data>(conn: &rustls::ConnectionCommon<Data>) -> Option<[u8; 32]> {
     let cert = conn.peer_certificates()?.first()?;
@@ -761,7 +766,8 @@ pub fn make_server_tls_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(ring_tls_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     config.alpn_protocols = vec![b"lanshare".to_vec()];
@@ -819,7 +825,9 @@ impl ServerCertVerifier for DangerNoVerify {
 
 /// Builds a ClientConfig configured to accept ephemeral self-signed LAN certificates.
 pub fn make_client_tls_config() -> ClientConfig {
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(ring_tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring crypto provider supports default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(DangerNoVerify))
         .with_no_client_auth();
